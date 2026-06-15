@@ -6,11 +6,13 @@ class SequenceRequest:
         self.prompt_tokens = prompt_tokens
         self.max_tokens = max_tokens
         self.status = "WAITIING"
+
+        self.generated_tokens: List[int] = []
     
     @property
     def total_length(self) -> int:
         return len(self.prompt_tokens) + len(self.generated_tokens)
     
     @property
-    def generated_tokens(self) -> List[int]:
+    def all_tokens(self) -> List[int]:
         return self.prompt_tokens + self.generated_tokens

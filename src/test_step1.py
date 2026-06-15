@@ -2,7 +2,7 @@
 import torch
 from src.config import LlamaConfig
 from src.model import LlamaModel
-from src.weight_loader import load_weights_into_model
+from src.weight_loader import load_weights
 
 def run_sanity_check():
     # 1. Direct the paths to your downloaded files
@@ -14,7 +14,7 @@ def run_sanity_check():
     model = LlamaModel(config)
     
     # 3. Load and transition layers to CUDA
-    model = load_weights_into_model(model, safetensors_file)
+    model = load_weights(model, safetensors_file)
     model.eval()
     
     # Mock Batch Pass
@@ -24,8 +24,14 @@ def run_sanity_check():
         logits = model(dummy_input)
         
     print("\n--- SANITY CHECK RESULT ---")
-    print(f"Actual Engine Output Shape: {list(logits.shape)}")
-    print("🎉 Configuration dynamically parsed and backbone running perfectly!")
+    print("Expected Output Shape (Batch, Tokens, Vocab): [2, 4, 32000]")
+    print(f"Actual Engine Output Shape:                  {list(logits.shape)}")
+    
+    if logits.shape == (2, 4, 32000):
+        print("\n🎉 Step 1 Complete! The backbone model functions perfectly.")
+    else:
+        print("\n❌ Dimension error. Check structural config specifications.")
+
 
 if __name__ == "__main__":
     run_sanity_check()

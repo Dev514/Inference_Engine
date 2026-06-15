@@ -16,7 +16,7 @@ class LlamaConfig:
         self.intermediate_size = config_data.get("intermediate_size", 5632)
         self.num_hidden_layers = config_data.get("num_hidden_layers", 22)
         self.num_attention_heads = config_data.get("num_attention_heads", 32)
-        
+        self.eos_token_id = config_data.get("eos_token_id", 2)
         # Handle structural variations (some models use different key names)
         self.num_key_value_heads = config_data.get(
             "num_key_value_heads", 
