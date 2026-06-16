@@ -3,6 +3,7 @@ import torch
 import torch.nn as nn
 import math
 from src.config import LlamaConfig
+from src.cache import NaiveKVCache, PagedKVCache
 
 class LlamaRotaryEmbedding(nn.Module):
     def __init__(self, dim, max_position_embeddings=2048, base=10000, device=None):
@@ -93,11 +94,68 @@ class LlamaAttention(nn.Module):
         q, k = apply_rotary_pos_emb(q, k, cos, sin, position_ids)
 
         if cache is not None and batch_slots is not None:
-            for idx, slot in enumerate(batch_slots):
-                start_idx = current_lengths[idx] - S
-                cache.update_layer(self.layer_idx, slot, start_idx, k[idx], v[idx])
-            
-            k, v = cache.get_layer_history(self.layer_idx, batch_slots, current_lengths)
+            # --- PATH A: NAIVE CONTIGUOUS ENGINE PATH ---
+            if isinstance(cache, NaiveKVCache):
+                for idx, slot in enumerate(batch_slots):
+                    start_idx = current_lengths[idx] - S
+                    cache.update_layer(self.layer_idx, slot, start_idx, k[idx], v[idx])
+                k, v = cache.get_layer_history(self.layer_idx, batch_slots, current_lengths)
+            # --- PATH B: PAGED REWRITE ENGINE PATH ---
+            elif isinstance(cache, PagedKVCache):
+                k_histories = []
+                v_histories = []
+                
+                for idx, block_table in enumerate(batch_slots):
+                    # --- FIXED: CHOOSE MATH BASED ON PHASE ---
+                    
+                    if S > 1:
+                        # PHASE 1: PREFILL PHASE (Writing a sequence of multiple prompt tokens)
+                        for t_idx in range(S):
+                            global_token_pos = t_idx  # Prefill always starts cleanly at index 0
+                            block_list_idx = global_token_pos // cache.block_size
+                            block_offset = global_token_pos % cache.block_size
+                            physical_block_id = block_table[block_list_idx]
+                            
+                            cache.write_to_block(
+                                self.layer_idx, physical_block_id, block_offset,
+                                k[idx, :, t_idx:t_idx+1, :], v[idx, :, t_idx:t_idx+1, :]
+                            )
+                    else:
+                        # PHASE 2: DECODE PHASE (Writing a single newly generated token)
+                        global_token_pos = current_lengths[idx] - 1
+                        block_list_idx = global_token_pos // cache.block_size
+                        block_offset = global_token_pos % cache.block_size
+                        physical_block_id = block_table[block_list_idx]
+                        
+                        cache.write_to_block(
+                            self.layer_idx, physical_block_id, block_offset,
+                            k[idx, :, 0:1, :], v[idx, :, 0:1, :]
+                        )
+                    
+                    # Fetch and piece back the accumulated scattered historical blocks
+                    k_seq, v_seq = cache.read_sequence_history(self.layer_idx, block_table, current_lengths[idx])
+                    k_histories.append(k_seq)
+                    v_histories.append(v_seq)
+                
+                # Align shapes across variable batch items using pad dimensions
+                max_context_len = max(t.shape[1] for t in k_histories)
+                padded_k_histories = []
+                padded_v_histories = []
+                
+                for idx, k_seq in enumerate(k_histories):
+                    v_seq = v_histories[idx]
+                    current_len = k_seq.shape[1]
+                    pad_len = max_context_len - current_len
+                    
+                    if pad_len > 0:
+                        padded_k_histories.append(torch.nn.functional.pad(k_seq, (0, 0, 0, pad_len)))
+                        padded_v_histories.append(torch.nn.functional.pad(v_seq, (0, 0, 0, pad_len)))
+                    else:
+                        padded_k_histories.append(k_seq)
+                        padded_v_histories.append(v_seq)
+                        
+                k = torch.stack(padded_k_histories)
+                v = torch.stack(padded_v_histories)
 
         num_queries_per_kv = self.num_heads // self.num_kv_heads
         if num_queries_per_kv > 1:

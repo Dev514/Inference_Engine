@@ -5,6 +5,8 @@ from src.config import LlamaConfig
 from src.model import LlamaModel
 from src.request import SequenceRequest
 from src.cache import NaiveKVCache
+from src.cache import PagedKVCache
+from src.block_manager import BlockAllocator
 
 class SimpleInferenceEngine:
     def __init__(self, config: LlamaConfig, model: LlamaModel, tokenizer_path: str, max_batch_size: int = 4):
@@ -117,3 +119,88 @@ class SimpleInferenceEngine:
             if not has_work:
                 break
         print("All requests processed successfully!")
+
+class PagedInferenceEngine:
+    """The Phase 3 virtual paging engine using the BlockAllocator tracking logic."""
+    def __init__(self, config: LlamaConfig, model: LlamaModel, tokenizer_path: str, max_batch_size: int = 4, num_blocks: int = 500, block_size: int = 4):
+        self.config = config
+        self.model = model.eval()
+        self.max_batch_size = max_batch_size
+        self.tokenizer = Tokenizer.from_file(tokenizer_path)
+        self.block_size = block_size
+        self.allocator = BlockAllocator(num_blocks=num_blocks, block_size=block_size)
+        self.cache = PagedKVCache(config, num_total_blocks=num_blocks, block_size=block_size)
+        self.waiting_queue: List[SequenceRequest] = []
+        self.running_batch: List[SequenceRequest] = [None] * max_batch_size
+
+    def add_request(self, prompt_text: str, max_tokens: int = 64):
+        encoding = self.tokenizer.encode(prompt_text)
+        eos_id = getattr(self.config, "eos_token_id", 2)
+        if eos_id is None:
+            eos_id = 2
+        req = SequenceRequest(len(self.waiting_queue) + sum(1 for r in self.running_batch if r is not None), encoding.ids, max_tokens, eos_token_id=eos_id)
+        self.waiting_queue.append(req)
+        print(f"📥 [Paged Engine] Queued Request {req.request_id}: \"{prompt_text}\"")
+
+    def _step(self):
+        for slot_idx in range(self.max_batch_size):
+            if self.running_batch[slot_idx] is None and self.waiting_queue:
+                new_req = self.waiting_queue.pop(0)
+                if self.allocator.can_allocate(len(new_req.prompt_tokens)):
+                    new_req.status = "RUNNING"
+                    self.running_batch[slot_idx] = new_req
+                    self.allocator.allocate(new_req.request_id, len(new_req.prompt_tokens))
+                    self._run_prefill(new_req, slot_idx)
+                else:
+                    self.waiting_queue.insert(0, new_req)
+                    break
+
+        active_slots = [i for i, req in enumerate(self.running_batch) if req is not None]
+        if not active_slots: return False
+
+        input_ids_list, position_ids_list, current_lengths, batch_block_tables = [], [], [], []
+        for slot_idx in active_slots:
+            req = self.running_batch[slot_idx]
+            current_lengths.append(req.total_length)
+            input_ids_list.append(torch.tensor([req.generated_tokens[-1]], device="cuda"))
+            position_ids_list.append(torch.tensor([req.total_length - 1], device="cuda"))
+            self.allocator.append_slot(req.request_id, req.total_length - 1)
+            
+            pristine_table = [int(b_id) for b_id in self.allocator.block_tables[req.request_id]]
+            batch_block_tables.append(pristine_table)
+
+        with torch.no_grad():
+            logits = self.model(torch.stack(input_ids_list), torch.stack(position_ids_list), cache=self.cache, batch_slots=batch_block_tables, current_lengths=current_lengths)
+        
+        finished_requests = []   
+        for idx, slot_idx in enumerate(active_slots):
+            req = self.running_batch[slot_idx]
+            next_token = torch.argmax(logits[idx, -1, :], dim=-1).item()
+            req.generated_tokens.append(next_token)
+            if len(req.generated_tokens) >= req.max_tokens or next_token == req.eos_token_id:
+                status_reason = "Hit EOS Token" if next_token == req.eos_token_id else "Reached Max Tokens"
+                print(f"\n✨ [Paged Request {req.request_id} Complete | Reason: {status_reason}]")
+                print(f"Output: {self.tokenizer.decode(req.generated_tokens)}")
+                print("-" * 40)
+                
+                # Mark this request slot to be cleared out AFTER the iteration finishes
+                finished_requests.append((slot_idx, req.request_id))
+        
+        for slot_idx, req_id in finished_requests:
+            self.allocator.free(req_id)
+            self.running_batch[slot_idx] = None
+        
+        return True
+
+    def _run_prefill(self, req: SequenceRequest, slot_idx: int):
+        prompt_len = len(req.prompt_tokens)
+        pristine_prefill_table = [[int(b_id) for b_id in self.allocator.block_tables[req.request_id]]]
+        # block_table = [list(self.allocator.block_tables[req.request_id])]
+        with torch.no_grad():
+            logits = self.model(torch.tensor([req.prompt_tokens], device="cuda"), torch.arange(prompt_len, device="cuda").unsqueeze(0), cache=self.cache, batch_slots=pristine_prefill_table, current_lengths=[prompt_len])
+        first_token = torch.argmax(logits[0, -1, :], dim=-1).item()
+        req.generated_tokens.append(first_token)
+
+    def generate(self):
+        print("\nStarting Paged-vLLM Execution Engine...")
+        while self._step(): pass
